@@ -29,8 +29,10 @@ derivative works thereof, in binary and source code form.
 #ifndef HERA_WASSERSTEIN_H
 #define HERA_WASSERSTEIN_H
 
+#include <algorithm>
+#include <type_traits>
+#include <utility>
 #include <vector>
-#include <map>
 #include <math.h>
 
 #include "wasserstein/def_debug_ws.h"
@@ -49,26 +51,46 @@ namespace hera
 namespace ws
 {
 
-    // compare as multisets
-    template<class PairContainer>
-    inline bool are_equal(const PairContainer& dgm1, const PairContainer& dgm2)
+    // A's normal points precede B's, each paired with its projection in the other vector
+    template<class Real>
+    inline bool match_equal_finite_points(const std::vector<DiagramPoint<Real>>& A,
+                                          const std::vector<DiagramPoint<Real>>& B,
+                                          bool return_matching, AuctionResult<Real>& result)
     {
-        using Traits = typename hera::DiagramTraits<PairContainer>;
-        using PointType = typename Traits::PointType;
+        using Point = DiagramPoint<Real>;
+        const auto first_diag = std::partition_point(A.begin(), A.end(),
+                [](const Point& p) { return p.is_normal(); });
+        const size_t n = first_diag - A.begin();
+        if (n != A.size() - n)
+            return false;
 
-        std::map<PointType, int> m1, m2;
+        // Sort pointers, not the auction inputs. IDs only break ties between duplicates.
+        std::vector<const Point*> points;
+        points.reserve(A.size());
+        for(size_t i = 0; i < n; ++i)
+            points.push_back(&A[i]);
+        for(size_t i = n; i < B.size(); ++i)
+            points.push_back(&B[i]);
 
-        for(auto&& pair1 : dgm1) {
-            if (Traits::get_x(pair1) != Traits::get_y(pair1))
-                m1[pair1]++;
+        auto less = [](const Point* a, const Point* b) { return *a < *b; };
+        std::sort(points.begin(), points.begin() + n, less);
+        std::sort(points.begin() + n, points.end(), less);
+
+        // A powered distance can underflow to zero even for distinct coordinates
+        for(size_t i = 0; i < n; ++i) {
+            if (points[i]->x != points[n + i]->x or points[i]->y != points[n + i]->y)
+                return false;
         }
 
-        for(auto&& pair2 : dgm2) {
-            if (Traits::get_x(pair2) != Traits::get_y(pair2))
-                m2[pair2]++;
+        if (return_matching) {
+            for(size_t i = 0; i < n; ++i) {
+                int a = points[i]->id;
+                int b = points[n + i]->id;
+                result.add_to_matching(a, b);
+                result.add_to_matching(-b - 1, -a - 1);
+            }
         }
-
-        return m1 == m2;
+        return true;
     }
 
     // to handle points with one coordinate = infinity
@@ -212,9 +234,9 @@ namespace ws
             throw std::runtime_error("Bad epsilon factor in Wasserstein " + std::to_string(params.epsilon_common_ratio));
         }
 
-        if (A.empty() and B.empty()) {
-            return AuctionResult<RealType>();
-        }
+        AuctionResult<RealType> result;
+        if (match_equal_finite_points(A, B, params.return_matching, result))
+            return result;
 
         // just use Gauss-Seidel
         AuctionRunnerGS<RealType> auction(A, B, params);
@@ -283,11 +305,6 @@ wasserstein_cost_detailed(const PairContainer& A,
     constexpr RealType plus_inf = std::numeric_limits<RealType>::infinity();
     constexpr RealType minus_inf = -std::numeric_limits<RealType>::infinity();
 
-    // TODO: return matching here too?
-    if (hera::ws::are_equal(A, B)) {
-        return AuctionResult<RealType>();
-    }
-
     bool finite_a_empty = true;
     bool finite_b_empty = true;
     RealType total_cost_A = 0;
@@ -302,12 +319,17 @@ wasserstein_cost_detailed(const PairContainer& A,
     int n_plus_inf_minus_inf_A = 0;
     int n_minus_inf_plus_inf_B = 0;
     int n_plus_inf_minus_inf_B = 0;
+
+    // Plain pairs have no IDs; use original input positions for the matching
+    const bool use_indices = params.return_matching and
+            std::is_same<typename Traits::PointType, std::pair<RealType, RealType>>::value;
+    int index = 0;
     // loop over A, add projections of A-points to corresponding positions
     // in B-vector
     for(auto&& point_A : A) {
         RealType x = Traits::get_x(point_A);
         RealType y = Traits::get_y(point_A);
-        int  id = Traits::get_id(point_A);
+        int id = use_indices ? index++ : Traits::get_id(point_A);
 
         // skip diagonal points, including (inf, inf), (-inf, -inf)
         if (x == y) {
@@ -319,13 +341,13 @@ wasserstein_cost_detailed(const PairContainer& A,
         } else if (x == minus_inf && y == plus_inf) {
             n_minus_inf_plus_inf_A++;
         } else if ( x == plus_inf) {
-            y_plus_A.emplace_back(y, Traits::get_id(point_A));
+            y_plus_A.emplace_back(y, id);
         } else if (x == minus_inf) {
-            y_minus_A.emplace_back(y, Traits::get_id(point_A));
+            y_minus_A.emplace_back(y, id);
         } else if (y == plus_inf) {
-            x_plus_A.emplace_back(x, Traits::get_id(point_A));
+            x_plus_A.emplace_back(x, id);
         } else if (y == minus_inf) {
-            x_minus_A.emplace_back(x, Traits::get_id(point_A));
+            x_minus_A.emplace_back(x, id);
         } else {
             dgm_A.emplace_back(x, y,  DgmPoint::NORMAL, id);
             dgm_B.emplace_back(x, y,  DgmPoint::DIAG, -id - 1);
@@ -334,10 +356,11 @@ wasserstein_cost_detailed(const PairContainer& A,
         }
     }
     // the same for B
+    index = 0;
     for(auto&& point_B : B) {
         RealType x = Traits::get_x(point_B);
         RealType y = Traits::get_y(point_B);
-        int     id = Traits::get_id(point_B);
+        int id = use_indices ? index++ : Traits::get_id(point_B);
 
         if (x == y) {
             continue;
@@ -348,13 +371,13 @@ wasserstein_cost_detailed(const PairContainer& A,
         } else if (x == minus_inf && y == plus_inf) {
             n_minus_inf_plus_inf_B++;
         } else if (x == plus_inf) {
-            y_plus_B.emplace_back(y, Traits::get_id(point_B));
+            y_plus_B.emplace_back(y, id);
         } else if (x == minus_inf) {
-            y_minus_B.emplace_back(y, Traits::get_id(point_B));
+            y_minus_B.emplace_back(y, id);
         } else if (y == plus_inf) {
-            x_plus_B.emplace_back(x, Traits::get_id(point_B));
+            x_plus_B.emplace_back(x, id);
         } else if (y == minus_inf) {
-            x_minus_B.emplace_back(x, Traits::get_id(point_B));
+            x_minus_B.emplace_back(x, id);
         } else {
             dgm_A.emplace_back(x, y,  DgmPoint::DIAG, -id - 1);
             dgm_B.emplace_back(x, y,  DgmPoint::NORMAL, id);

@@ -124,6 +124,82 @@ TEST_CASE("simple cases", "wasserstein_dist")
 
 
 
+TEST_CASE("exact finite Wasserstein matching", "wasserstein_dist")
+{
+    using Diagram = std::vector<hera::DiagramPoint<double>>;
+    const double inf = std::numeric_limits<double>::infinity();
+    hera::AuctionParams<double> params;
+    params.max_num_phases = 30;
+
+    SECTION("only the points at infinity contribute") {
+        const PairVector a{{0, 1}, {0, inf}};
+        const PairVector b{{0, 1}, {1, inf}};
+        REQUIRE(hera::wasserstein_dist(a, b, params) == 1);
+    }
+
+    SECTION("reordered coordinates with different IDs") {
+        const Diagram a{{0, 1, 0}, {2, 3, 1}};
+        const Diagram b{{2, 3, 0}, {0, 1, 1}};
+        REQUIRE(hera::wasserstein_dist(a, b, params) == 0);
+
+        params.return_matching = true;
+        const auto result = hera::wasserstein_cost_detailed(a, b, params);
+        REQUIRE(result.num_phases == 0);
+        REQUIRE(result.final_relative_error == 0);
+        REQUIRE(result.matching_a_to_b_.at(0) == 1);
+        REQUIRE(result.matching_a_to_b_.at(1) == 0);
+        REQUIRE(result.matching_a_to_b_.at(-2) == -1);
+        REQUIRE(result.matching_a_to_b_.at(-1) == -2);
+    }
+
+    SECTION("identical pairs retain distinct input positions in the matching") {
+        const PairVector a{{0, 1}, {2, 2}, {0, 1}, {0, inf}};
+        params.return_matching = true;
+        const auto result = hera::wasserstein_cost_detailed(a, a, params);
+        REQUIRE(result.cost == 0);
+        REQUIRE(result.matching_a_to_b_.size() == 5);
+        for(int id : {0, 2, -1, -3, 3})
+            REQUIRE(result.matching_a_to_b_.at(id) == id);
+    }
+
+    SECTION("finite and optional infinite matches with non-unit power") {
+        const Diagram a{{0, 1, 3}, {0, inf, 4}, {2, 2, 5}};
+        const Diagram b{{0, 1, 6}, {2, inf, 7}};
+        params.wasserstein_power = 2;
+        params.return_matching = true;
+        for(bool match_inf : {false, true}) {
+            params.match_inf_points = match_inf;
+            const auto result = hera::wasserstein_cost_detailed(a, b, params);
+            REQUIRE(result.cost == 4);
+            REQUIRE(result.distance == 2);
+            REQUIRE(result.num_phases == 0);
+            REQUIRE(result.matching_a_to_b_.at(3) == 6);
+            REQUIRE(result.matching_b_to_a_.at(-4) == -7);
+            REQUIRE(result.matching_a_to_b_.size() == (match_inf ? 3 : 2));
+            if (match_inf)
+                REQUIRE(result.matching_b_to_a_.at(7) == 4);
+        }
+    }
+
+    SECTION("equal support with different multiplicities is not a zero matching") {
+        const PairVector a{{0, 1}, {0, 1}, {2, 3}};
+        const PairVector b{{0, 1}, {2, 3}, {2, 3}};
+        REQUIRE(hera::wasserstein_dist(a, b, params) == 1);
+    }
+
+    SECTION("underflow is not proof of an exact match") {
+        const PairVector a{{0, 1}};
+        const PairVector b{{1e-200, 1}};
+        params.wasserstein_power = 2;
+        params.max_num_phases = 1;
+        params.tolerate_max_iter_exceeded = true;
+        const auto result = hera::wasserstein_cost_detailed(a, b, params);
+        REQUIRE(result.num_phases == 1);
+        REQUIRE(result.final_relative_error > params.delta);
+    }
+}
+
+
 TEST_CASE("file cases", "wasserstein_dist")
 {
     PairVector diagram_A, diagram_B;
